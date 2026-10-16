@@ -1,0 +1,47 @@
+# Not part of the project: big, regenerable, or private.
+# (gitignore has no inline comments; every line below is a pattern.)
+
+# cloned and patched by scripts/setup.sh
+/llama.cpp/
+# reference clones such as Strata
+/ref/
+# GGUF weights, fetched by scripts/fetch-models.sh
+/models/
+# saved llama-server KV slots
+/slots/
+.switchboard/
+.DS_Store
+
+# generated data: rebuild with scripts/make-corpus.sh
+/data/*
+!/data/llama-docs.txt
+!/data/README.md
+
+# build products and scratch output
+*.o
+*.dylib
+*.orig
+*.log
+*.out
+*.err
+/bench/roundtrip
+/bench/vkprobe
+/bench/sgprobe
+/bench/test-mmid-mask
+/tools/moe-profile/moe-profile
+/bench/hot-sample.txt
+/bench/sched.log
+/tg-sample.txt
+/sched-debug.log
+/fa-test-1.log
+/ppl-16k-gpu.log
+/tg-run.log
+
+# raw logs kept because a documented claim cites them
+!/research/logs/*.log
+!/bench/fa-debug.log
+!/bench/fa-forced.log
+
+# private planning notes stay local
+/docs/PLAN.md
+/bench/ppl-text.txt

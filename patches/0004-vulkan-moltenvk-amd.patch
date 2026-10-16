@@ -1,0 +1,435 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 7794c63..65aba53 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -701,6 +701,7 @@ struct vk_device_struct {
+     bool subgroup_basic;
+     bool subgroup_arithmetic;
+     bool subgroup_shuffle;
++    bool fa_shuffle_apple_amd {}; // FA may use subgroup shuffle on MoltenVK+AMD (head sizes % 32 == 0 only)
+     bool subgroup_ballot;
+     bool subgroup_clustered;
+     bool subgroup_vote;
+@@ -716,6 +717,7 @@ struct vk_device_struct {
+     bool shader_64b_indexing;
+ 
+     bool integer_dot_product;
++    bool integer_dot_emulated {}; // forced on a driver that reports dot4 as not accelerated (MoltenVK)
+     // 0: default, 1: force mmvq, -1: disable mmvq
+     int32_t mmvq_mode;
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index 8357f01..d3b3275 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1202,7 +1202,9 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device,
+     vk_fa_tuning_params result{};
+     result.path = FA_SCALAR;
+ 
+-    if (device->vendor_id == VK_VENDOR_ID_INTEL) {
++    static const bool fa_no_sg  = getenv("GGML_VK_FA_DISABLE_SUBGROUPS") != nullptr; // tuning experiment
++    static const bool fa_no_occ = getenv("GGML_VK_FA_NO_OCCUPANCY_LIMIT") != nullptr;  // tuning experiment
++    if (device->vendor_id == VK_VENDOR_ID_INTEL || fa_no_sg) {
+         // Disable subgroup use due to performance issues when enforcing subgroup sizes
+         result.subgroup_size = 32;
+         result.disable_subgroups = true;
+@@ -1256,7 +1258,7 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device,
+     // On AMD RDNA, for small head sizes and big batch size the shader uses few registers, so too many subgroups get scheduled
+     // at once and end up thrashing the cache. Fix this by setting a large (unused) shmem buffer that reduces occupancy.
+     // This targets an occupancy of 4 subgroups per SIMD.
+-    if (device->vendor_id == VK_VENDOR_ID_AMD && device->properties.limits.maxComputeSharedMemorySize == 65536) {
++    if (!fa_no_occ && device->vendor_id == VK_VENDOR_ID_AMD && device->properties.limits.maxComputeSharedMemorySize == 65536) {
+         if (device->architecture != AMD_GCN && n_rows >= 64 && hsk <= 128) {
+             // 30kb target for hsk > 64, 26kb for <= 64 due to smaller workgroup size
+             // Values are guessed, tested on RDNA2
+@@ -4246,7 +4248,12 @@ vk_device ggml_vk_get_device(size_t idx) {
+         device->subgroup_shuffle = (vk11_props.subgroupSupportedStages & vk::ShaderStageFlagBits::eCompute) &&
+                                    (vk11_props.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eShuffle);
+ #ifdef __APPLE__
+-        if (device->vendor_id == VK_VENDOR_ID_AMD) {
++        // GGML_VK_FORCE_SUBGROUP_SHUFFLE=1 re-enables it to test whether the MoltenVK bug is still there
++        if (device->vendor_id == VK_VENDOR_ID_AMD && getenv("GGML_VK_FORCE_SUBGROUP_SHUFFLE") == nullptr) {
++            // Flash attention's shuffles were verified on a Radeon Pro 5300M (test-backend-ops FLASH_ATTN_EXT):
++            // every case with head sizes that are multiples of 32 passes; 40/72/80 with f16/f32 K/V fail.
++            // Keep shuffle off for the other ops and allow it for FA only, restricted to those head sizes.
++            device->fa_shuffle_apple_amd = device->subgroup_shuffle && getenv("GGML_VK_DISABLE_FA_SHUFFLE") == nullptr;
+             device->subgroup_shuffle = false;
+         }
+ #endif
+@@ -4275,7 +4282,14 @@ vk_device ggml_vk_get_device(size_t idx) {
+             device->coopmat_support = false;
+         }
+ 
+-        device->integer_dot_product = device->integer_dot_product && shader_integer_dot_product_props.integerDotProduct4x8BitPackedSignedAccelerated;
++        // MoltenVK exposes VK_KHR_shader_integer_dot_product on AMD/Intel Macs but reports it as not
++        // accelerated (Metal has no dot4). The driver lowers it to byte multiply-adds, which is the same
++        // software dot4 RDNA1 needs (cf. Strata's gfx1012 path), so allow opting in to the int8 MMQ path.
++        device->integer_dot_emulated = device->integer_dot_product &&
++            !shader_integer_dot_product_props.integerDotProduct4x8BitPackedSignedAccelerated &&
++            getenv("GGML_VK_FORCE_INTEGER_DOT") != nullptr;
++        device->integer_dot_product = device->integer_dot_product &&
++            (shader_integer_dot_product_props.integerDotProduct4x8BitPackedSignedAccelerated || device->integer_dot_emulated);
+ 
+         device->min_imported_host_pointer_alignment = external_memory_host_props.minImportedHostPointerAlignment;
+ 
+@@ -6611,6 +6625,12 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
+         return false;
+     }
+ 
++    // On MoltenVK the emulated-dot4 q8_0 mat-vec kernel gives wrong results for 2 < n <= 8
++    // (test-backend-ops MUL_MAT_ID n=4,5); keep q8_0 on the float path there.
++    if (device->integer_dot_emulated && src0_type == GGML_TYPE_Q8_0) {
++        return false;
++    }
++
+     // q6_k only has 2-byte alignment which makes it somewhat problematic,
+     // using MMVQ is only a win on Intel.
+     bool mmvq_q6 = device->vendor_id == VK_VENDOR_ID_INTEL;
+@@ -15579,10 +15599,14 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
+                 if ((op->src[1]->type == GGML_TYPE_BF16) != (op->src[2]->type == GGML_TYPE_BF16)) {
+                     return false;
+                 }
+-                if (!coopmat2 && !(device->subgroup_shuffle && device->subgroup_vote)) {
++                if (!coopmat2 && !((device->subgroup_shuffle || device->fa_shuffle_apple_amd) && device->subgroup_vote)) {
+                     // scalar/coopmat1 FA uses subgroupShuffle/subgroupAll
+                     return false;
+                 }
++                if (!coopmat2 && !device->subgroup_shuffle && device->fa_shuffle_apple_amd && ((HSK % 32) != 0 || (HSV % 32) != 0)) {
++                    // MoltenVK+AMD: these head sizes give wrong results (see fa_shuffle_apple_amd)
++                    return false;
++                }
+                 return true;
+             }
+         case GGML_OP_GET_ROWS:
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec.comp
+index 34be1f7..e9e092f 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec.comp
+@@ -142,6 +142,9 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+     const uint tid = gl_LocalInvocationID.x;
+ 
+     get_offsets(a_offset, b_offset, d_offset);
++    if (mul_mat_id_skip(d_offset, first_row, num_rows)) {
++        return;
++    }
+     const bool is_aligned_nonquant =
+         p.batch_stride_b % 4 == 0 && p.ncols % 4 == 0 &&
+         a_offset % 4 == 0 && b_offset % 4 == 0 &&
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_base.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_base.glsl
+index 4aeda68..e20a0a3 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_base.glsl
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_base.glsl
+@@ -90,6 +90,24 @@ layout (constant_id = 0) const uint BLOCK_SIZE = 32;
+ layout (constant_id = 1) const uint NUM_ROWS = 1;
+ layout (constant_id = 2) const uint NUM_COLS = 1;
+ 
++// Expert id -1 (hot-expert tier: this expert is computed on the CPU): write zero rows and skip the
++// weight reads. All invocations of a workgroup share the expert, so the early return is uniform.
++bool mul_mat_id_skip(const uint d_offset, const uint first_row, const uint num_rows) {
++#ifdef MUL_MAT_ID
++    if (expert_id == 0xFFFFFFFFu) {
++        if (gl_LocalInvocationID.x == 0) {
++            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
++                for (uint n = 0; n < num_rows; ++n) {
++                    data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(0);
++                }
++            }
++        }
++        return true;
++    }
++#endif
++    return false;
++}
++
+ #ifdef USE_SUBGROUP_ADD_NO_SHMEM
+ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
+     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq1_m.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq1_m.comp
+index 3ea24a7..4bbbc9c 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq1_m.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq1_m.comp
+@@ -94,6 +94,9 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint ib32,
+ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+     uint a_offset, b_offset, d_offset;
+     get_offsets(a_offset, b_offset, d_offset);
++    if (mul_mat_id_skip(d_offset, first_row, num_rows)) {
++        return;
++    }
+ 
+     const uint num_blocks_per_row = p.ncols / QUANT_K;
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq1_s.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq1_s.comp
+index fd953c8..9871ed2 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq1_s.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq1_s.comp
+@@ -57,6 +57,9 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint ib32,
+ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+     uint a_offset, b_offset, d_offset;
+     get_offsets(a_offset, b_offset, d_offset);
++    if (mul_mat_id_skip(d_offset, first_row, num_rows)) {
++        return;
++    }
+ 
+     const uint num_blocks_per_row = p.ncols / QUANT_K;
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq2_s.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq2_s.comp
+index b4f6d1d..ef60e1a 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq2_s.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq2_s.comp
+@@ -52,6 +52,9 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid,
+ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+     uint a_offset, b_offset, d_offset;
+     get_offsets(a_offset, b_offset, d_offset);
++    if (mul_mat_id_skip(d_offset, first_row, num_rows)) {
++        return;
++    }
+ 
+     const uint num_blocks_per_row = p.ncols / QUANT_K;
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq2_xs.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq2_xs.comp
+index d8dafe5..6df12cd 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq2_xs.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq2_xs.comp
+@@ -67,6 +67,9 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid,
+ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+     uint a_offset, b_offset, d_offset;
+     get_offsets(a_offset, b_offset, d_offset);
++    if (mul_mat_id_skip(d_offset, first_row, num_rows)) {
++        return;
++    }
+ 
+     const uint num_blocks_per_row = p.ncols / QUANT_K;
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq2_xxs.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq2_xxs.comp
+index f75dcf8..d694ff0 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq2_xxs.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq2_xxs.comp
+@@ -49,6 +49,9 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid,
+ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+     uint a_offset, b_offset, d_offset;
+     get_offsets(a_offset, b_offset, d_offset);
++    if (mul_mat_id_skip(d_offset, first_row, num_rows)) {
++        return;
++    }
+ 
+     const uint num_blocks_per_row = p.ncols / QUANT_K;
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq3_s.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq3_s.comp
+index 42f52b4..f44d85b 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq3_s.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq3_s.comp
+@@ -55,6 +55,9 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid,
+ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+     uint a_offset, b_offset, d_offset;
+     get_offsets(a_offset, b_offset, d_offset);
++    if (mul_mat_id_skip(d_offset, first_row, num_rows)) {
++        return;
++    }
+ 
+     const uint num_blocks_per_row = p.ncols / QUANT_K;
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq3_xxs.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq3_xxs.comp
+index a888981..b780e6c 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq3_xxs.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq3_xxs.comp
+@@ -50,6 +50,9 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid,
+ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+     uint a_offset, b_offset, d_offset;
+     get_offsets(a_offset, b_offset, d_offset);
++    if (mul_mat_id_skip(d_offset, first_row, num_rows)) {
++        return;
++    }
+ 
+     const uint num_blocks_per_row = p.ncols / QUANT_K;
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq4_xs.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq4_xs.comp
+index a2b99d9..08f940d 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq4_xs.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_iq4_xs.comp
+@@ -59,6 +59,9 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+     uint a_offset, b_offset, d_offset;
+ 
+     get_offsets(a_offset, b_offset, d_offset);
++    if (mul_mat_id_skip(d_offset, first_row, num_rows)) {
++        return;
++    }
+ 
+     const uint num_blocks_per_row = p.ncols / QUANT_K;
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q2_k.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q2_k.comp
+index 975cec8..9124166 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q2_k.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q2_k.comp
+@@ -81,6 +81,9 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid,
+ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+     uint a_offset, b_offset, d_offset;
+     get_offsets(a_offset, b_offset, d_offset);
++    if (mul_mat_id_skip(d_offset, first_row, num_rows)) {
++        return;
++    }
+ 
+     const uint num_blocks_per_row = p.ncols / QUANT_K;
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q3_k.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q3_k.comp
+index 93e48b7..ebf89c7 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q3_k.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q3_k.comp
+@@ -76,6 +76,9 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint ix, co
+ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+     uint a_offset, b_offset, d_offset;
+     get_offsets(a_offset, b_offset, d_offset);
++    if (mul_mat_id_skip(d_offset, first_row, num_rows)) {
++        return;
++    }
+ 
+     const uint num_blocks_per_row = p.ncols / QUANT_K;
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp
+index 93fbacc..07ba613 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q4_k.comp
+@@ -87,6 +87,9 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im,
+ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+     uint a_offset, b_offset, d_offset;
+     get_offsets(a_offset, b_offset, d_offset);
++    if (mul_mat_id_skip(d_offset, first_row, num_rows)) {
++        return;
++    }
+ 
+     const uint num_blocks_per_row = p.ncols / QUANT_K;
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q5_k.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q5_k.comp
+index 54d7e1b..6b8aa3c 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q5_k.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q5_k.comp
+@@ -119,6 +119,9 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im,
+ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+     uint a_offset, b_offset, d_offset;
+     get_offsets(a_offset, b_offset, d_offset);
++    if (mul_mat_id_skip(d_offset, first_row, num_rows)) {
++        return;
++    }
+ 
+     const uint num_blocks_per_row = p.ncols / QUANT_K;
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k.comp
+index 3e89d91..44cec81 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_q6_k.comp
+@@ -79,6 +79,9 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint itid,
+ void compute_outputs(const uint first_row, const uint num_rows) {
+     uint a_offset, b_offset, d_offset;
+     get_offsets(a_offset, b_offset, d_offset);
++    if (mul_mat_id_skip(d_offset, first_row, num_rows)) {
++        return;
++    }
+ 
+     const uint num_blocks_per_row = p.ncols / QUANT_K;
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_tq1_0.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_tq1_0.comp
+index 2c99a26..31cf8a3 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_tq1_0.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_tq1_0.comp
+@@ -12,6 +12,9 @@ FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+     uint a_offset, b_offset, d_offset;
+     get_offsets(a_offset, b_offset, d_offset);
++    if (mul_mat_id_skip(d_offset, first_row, num_rows)) {
++        return;
++    }
+ 
+     const uint num_blocks_per_row = p.ncols / QUANT_K;
+     const uint tid = gl_LocalInvocationID.x;
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_tq2_0.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_tq2_0.comp
+index 689cfc4..683d84c 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_tq2_0.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vec_tq2_0.comp
+@@ -59,6 +59,9 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint v_im,
+ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+     uint a_offset, b_offset, d_offset;
+     get_offsets(a_offset, b_offset, d_offset);
++    if (mul_mat_id_skip(d_offset, first_row, num_rows)) {
++        return;
++    }
+ 
+     const uint num_blocks_per_row = p.ncols / QUANT_K;
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq.comp
+index 3383aa8..b19082b 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mat_vecq.comp
+@@ -8,6 +8,7 @@
+ #define KVALUES_IQ4NL_I8
+ #define B_TYPE block_q8_1_x4
+ 
++#include "soft_dot4.glsl"
+ #include "mul_mat_vec_base.glsl"
+ 
+ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+@@ -78,6 +79,9 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
+     const uint tid = gl_LocalInvocationID.x;
+ 
+     get_offsets(a_offset, b_offset, d_offset);
++    if (mul_mat_id_skip(d_offset, first_row, num_rows)) {
++        return;
++    }
+     a_offset *= QUANT_K / QUANT_K_Q8_1;
+     b_offset /= QUANT_K_Q8_1;
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq.comp
+index 1866386..1f627c6 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq.comp
+@@ -22,6 +22,7 @@
+ #endif
+ 
+ #include "types.glsl"
++#include "soft_dot4.glsl"
+ 
+ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+ 
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/soft_dot4.glsl b/ggml/src/ggml-vulkan/vulkan-shaders/soft_dot4.glsl
+new file mode 100644
+index 0000000..bed9129
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/soft_dot4.glsl
+@@ -0,0 +1,24 @@
++#ifndef SOFT_DOT4_GLSL
++#define SOFT_DOT4_GLSL
++
++// Software 4x int8 dot product, adapted from Strata's RDNA1 (gfx1012) path
++// (include/strata/hip_compat/intrinsics.hpp, MIT), which in turn follows
++// ggml-cuda's SDWA sequence: sign-extend each byte lane, multiply, add.
++// MoltenVK exposes GL_EXT_integer_dot_product but has no dot4 in Metal, so
++// its own lowering is slow; this keeps the arithmetic in plain 32-bit ALU ops.
++// Only built when GGML_VK_SOFT_DOT4 is defined (Intel-Mac MoltenVK builds).
++#ifdef GGML_VK_SOFT_DOT4
++int soft_dot4(const int a, const int b) {
++    const ivec4 va = (ivec4(a) << ivec4(24, 16, 8, 0)) >> 24;
++    const ivec4 vb = (ivec4(b) << ivec4(24, 16, 8, 0)) >> 24;
++    return va.x * vb.x + va.y * vb.y + va.z * vb.z + va.w * vb.w;
++}
++uint soft_dot4(const uint a, const uint b) {
++    const uvec4 va = (uvec4(a) >> uvec4(0, 8, 16, 24)) & 0xFFu;
++    const uvec4 vb = (uvec4(b) >> uvec4(0, 8, 16, 24)) & 0xFFu;
++    return va.x * vb.x + va.y * vb.y + va.z * vb.z + va.w * vb.w;
++}
++#define dotPacked4x8EXT soft_dot4
++#endif
++
++#endif
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 42ddf48..a84e232 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -381,6 +381,10 @@ void string_to_spv_func(std::string name, std::string in_path, std::string out_p
+     for (const auto& define : defines) {
+         cmd.push_back("-D" + define.first + "=" + define.second);
+     }
++#if defined(__APPLE__)
++    // Intel-Mac MoltenVK: replace dotPacked4x8EXT with soft_dot4 (see soft_dot4.glsl).
++    cmd.push_back("-DGGML_VK_SOFT_DOT4=1");
++#endif
+ 
+     std::string command;
+     for (const auto& part : cmd) {

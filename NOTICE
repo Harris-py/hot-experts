@@ -1,0 +1,16 @@
+hot-experts builds on, and distributes patches for, third-party software.
+
+llama.cpp / ggml            MIT    https://github.com/ggml-org/llama.cpp
+  The patches in patches/ modify llama.cpp at commit 5cdadfc and are distributed under llama.cpp's MIT terms.
+  data/llama-docs.txt is a concatenation of llama.cpp documentation (MIT), kept so perplexity numbers are reproducible.
+
+Strata                      MIT    https://github.com/Niko1221/Strata
+  Design inspiration (profile-ranked static expert residency, CPU computes misses, suffix drafting, MoE-aware
+  speculation controller). ggml-vulkan/vulkan-shaders/soft_dot4.glsl (patch 0004) adapts the RDNA1 (gfx1012)
+  software dot4 sequence from Strata's include/strata/hip_compat/intrinsics.hpp, which in turn adapts llama.cpp's
+  ggml-cuda/common.cuh. No Strata source files are copied into this repository.
+
+MoltenVK, Vulkan loader/headers, shaderc: installed separately via Homebrew under their own licenses.
+
+Model weights are not part of this repository and keep their own licenses (LFM2 / LFM2.5: Liquid AI "lfm1.0";
+Gemma 4: Gemma terms; Qwen: Apache-2.0). Read each model card before redistributing anything.

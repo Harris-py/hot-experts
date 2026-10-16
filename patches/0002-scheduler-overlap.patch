@@ -1,0 +1,142 @@
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index ffbcba3..f923dd5 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -957,6 +957,9 @@ struct ggml_backend_sched {
+     int cur_copy;
+     int next_copy;
+     ggml_backend_event_t events[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_COPIES];
++
++    // backends with queued downloads of split inputs into host memory, synchronized once per split
++    bool pending_download[GGML_SCHED_MAX_BACKENDS];
+     struct ggml_tensor ** graph_inputs;
+     int n_graph_inputs;
+     int graph_inputs_capacity;
+@@ -1852,6 +1855,21 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
+     // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
+     if (!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
++        // download into host memory: queue it on the source backend and wait once for all the inputs of the split,
++        // instead of a synchronize and a blocking read per input (each a GPU round trip, e.g. on MoltenVK)
++        const int input_backend_id = ggml_backend_sched_backend_id(sched, input_backend);
++        if (input_backend_id >= 0 && input_backend->iface.get_tensor_async != NULL &&
++            input_cpy->buffer != NULL && ggml_backend_buffer_is_host(input_cpy->buffer) &&
++            ggml_is_contiguous(input) && ggml_is_contiguous(input_cpy) && ggml_nbytes(input) == ggml_nbytes(input_cpy)) {
++            if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
++                ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
++            } else {
++                ggml_backend_synchronize(split_backend);
++            }
++            ggml_backend_tensor_get_async(input_backend, input, input_cpy->data, 0, ggml_nbytes(input));
++            sched->pending_download[input_backend_id] = true;
++            return;
++        }
+         ggml_backend_synchronize(input_backend);
+         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
+@@ -1868,6 +1886,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+ 
+     int prev_backend_id = -1;
+ 
++    const int cpu_backend_id = sched->n_backends - 1; // the CPU backend is always last
++    static const bool early_launch = getenv("GGML_SCHED_NO_EARLY_LAUNCH") == NULL;
++    int  prefix_done = 0;                                   // nodes of this split launched early
++    std::vector<bool> inputs_done;                          // inputs of this split copied early (split inputs grow past GGML_SCHED_MAX_SPLIT_INPUTS)
++
+     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
+         struct ggml_backend_sched_split * split = &splits[split_id];
+         int split_backend_id = split->backend_id;
+@@ -1886,18 +1909,82 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         // copy the input tensors to the split backend
+         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+-            if (!ggml_backend_sched_is_host_weight(split->inputs[input_id])) {
++            if (!ggml_backend_sched_is_host_weight(split->inputs[input_id]) && !(input_id < (int) inputs_done.size() && inputs_done[input_id])) {
+                 ggml_backend_sched_copy_input(sched, split, split->inputs[input_id]);
+             }
+         }
++        // the copy callback of the host weights reads the other inputs, so finish their downloads first
++        for (int b = 0; b < sched->n_backends; b++) {
++            if (sched->pending_download[b]) {
++                ggml_backend_synchronize(sched->backends[b]);
++                sched->pending_download[b] = false;
++            }
++        }
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+             if (ggml_backend_sched_is_host_weight(split->inputs[input_id])) {
+                 ggml_backend_sched_copy_input(sched, split, split->inputs[input_id]);
+             }
+         }
+ 
++        // early launch of the next split: the GPU starts the part of its graph that does not need this CPU split
++        // (e.g. the hot experts of a MoE layer) while the CPU computes (the cold experts)
++        int  next_prefix = 0;
++        std::vector<bool> next_inputs_done;
++        if (early_launch && !sched->callback_eval && split_backend_id == cpu_backend_id && split_id + 1 < sched->n_splits) {
++            struct ggml_backend_sched_split * next = &splits[split_id + 1];
++            if (next->backend_id != cpu_backend_id) {
++                // inputs of next produced on the CPU (this split or earlier) must wait; host weights too
++                std::vector<struct ggml_tensor *> deferred;
++                bool ok = true;
++                for (int i = 0; i < next->n_inputs; i++) {
++                    struct ggml_tensor * in = next->inputs[i];
++                    const int in_backend = tensor_backend_id(in);
++                    if (in_backend == cpu_backend_id || ggml_backend_sched_is_host_weight(in) || (in->flags & GGML_TENSOR_FLAG_INPUT)) {
++                        deferred.push_back(tensor_copy(in, next->backend_id, sched->cur_copy));
++                    }
++                }
++                // the prefix ends at the first node that reads a deferred input
++                int j = 0;
++                for (; j < next->graph.n_nodes && ok; j++) {
++                    struct ggml_tensor * node = next->graph.nodes[j];
++                    bool uses = false;
++                    for (int k = 0; k < GGML_MAX_SRC && !uses; k++) {
++                        for (struct ggml_tensor * d : deferred) {
++                            if (node->src[k] != NULL && node->src[k] == d) {
++                                uses = true;
++                                break;
++                            }
++                        }
++                    }
++                    if (uses) {
++                        break;
++                    }
++                }
++                if (j > 0) {
++                    next_inputs_done.assign(next->n_inputs, false);
++                    for (int i = 0; i < next->n_inputs; i++) {
++                        struct ggml_tensor * in = next->inputs[i];
++                        const bool is_deferred = tensor_backend_id(in) == cpu_backend_id || ggml_backend_sched_is_host_weight(in) || (in->flags & GGML_TENSOR_FLAG_INPUT);
++                        if (!is_deferred) {
++                            ggml_backend_sched_copy_input(sched, next, in);
++                            next_inputs_done[i] = true;
++                        }
++                    }
++                    struct ggml_cgraph gv = ggml_graph_view(&next->graph, 0, j);
++                    enum ggml_status ec = ggml_backend_graph_compute_async(sched->backends[next->backend_id], &gv);
++                    if (ec != GGML_STATUS_SUCCESS) {
++                        return ec;
++                    }
++                    next_prefix = j;
++                }
++            }
++        }
++
+         if (!sched->callback_eval) {
+-            enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
++            struct ggml_cgraph gv = ggml_graph_view(&split->graph, prefix_done, split->graph.n_nodes);
++            enum ggml_status ec = prefix_done == 0 ?
++                ggml_backend_graph_compute_async(split_backend, &split->graph) :
++                (prefix_done < split->graph.n_nodes ? ggml_backend_graph_compute_async(split_backend, &gv) : GGML_STATUS_SUCCESS);
+             if (ec != GGML_STATUS_SUCCESS) {
+                 return ec;
+             }
+@@ -1941,6 +2028,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         }
+ 
+         prev_backend_id = split_backend_id;
++        prefix_done = next_prefix;
++        inputs_done = std::move(next_inputs_done);
+     }
+ 
+     return GGML_STATUS_SUCCESS;

@@ -1,0 +1,11 @@
+0.00.926.853 W common_fit_params: failed to fit params to free device memory: n_gpu_layers already set by user to 99, abort
+0.03.187.346 I cmn          init: llama threadpool init, n_threads = 6
+0.05.598.503 I 
+0.05.598.583 I system_info: n_threads = 6 (n_threads_batch = 6) / 12 | CPU : SSE3 = 1 | SSSE3 = 1 | AVX = 1 | AVX2 = 1 | F16C = 1 | FMA = 1 | BMI2 = 1 | LLAMAFILE = 1 | ACCELERATE = 1 | REPACK = 1 | 
+0.05.598.607 I perplexity: tokenizing the input ..
+0.05.763.336 I perplexity: tokenization took 164.727 ms
+0.05.764.243 I perplexity: calculating perplexity over 2 chunks, n_ctx=16384, batch_size=512, n_seq=1
+8.35.241.958 I perplexity: 509.48 seconds per pass - ETA 16.97 minutes
+[1]4.2532,[2]3.9274,
+17.41.610.786 I Final estimate: PPL = 3.9274 +/- 0.07312
+
