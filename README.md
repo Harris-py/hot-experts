@@ -3,7 +3,7 @@
 **Run 24–35B Mixture-of-Experts language models on a 2019 Intel MacBook.**
 Profile-guided hot-expert caching, CPU/GPU overlap and speculative decoding, built as patches on llama.cpp's Vulkan backend (through MoltenVK) and tuned for a 4 GB AMD Radeon Pro 5300M.
 
-> **Status: research prototype, actively developed, private for now.** Every number was measured on one laptop that throttles when hot. Read [What works and what doesn't](#what-works-and-what-doesnt) before trusting a headline.
+> **Status: research prototype, actively developed.** Every number was measured on one laptop that throttles when hot. Read [What works and what doesn't](#what-works-and-what-doesnt) before trusting a headline.
 
 ---
 
